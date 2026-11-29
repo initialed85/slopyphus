@@ -11,12 +11,23 @@
 # `docker.io/` prefix - because that transformer matches the name string, not a normalised reference, and
 # a name that matches nothing is a deploy Argo reports green while every pod keeps its old image.
 #
-# This file duplicates `.woodpecker/ci.yaml`'s build on purpose, and runs after it on a push to master.
+# This file duplicates `.woodpecker/ci.yaml`'s build on purpose, and now *waits* for it on a push to master.
 # ci.yaml is the gate that must pass for a change to be acceptable (it builds, and it renders the front's
 # config against a real nginx and asserts what came out); this file is the publish, and a publish should
 # not happen on a build that was never checked. The duplication is two `docker build`s against the same
 # pinned node, whose layer cache makes the second one mostly `CACHED` - which is why the build is pinned
 # to one node at all.
+#
+# The `depends_on: [ci]` at the bottom of this file is what makes "the gate runs first" true rather than a
+# statement of intent. Measured on 2026-11-29 while coordinating the fleet roll, by pi-ed and independently
+# here: two workflow files with the same `when: event: push, branch: master` are two *parallel* Woodpecker
+# workflows, not an ordering. Nothing in the old shape could stop this publish - so a commit that ci.yaml
+# would have refused still published, was stamped into home-ops, and was synced by Argo, and "CI green before
+# the roll" described a pipeline that ran alongside the rollout rather than one that could have blocked it.
+# Woodpecker runs workflows in parallel by default; `depends_on` names the other workflow by filename without
+# the extension (docs/usage/workflows: "a workflow doesn't execute until all of its dependencies finished
+# successfully"), so the gate now has the power its comments always claimed. Note this is the file-level
+# depends_on, which is a different thing from the step-level `depends_on` on deploy-home-ops below.
 #
 # Pushing does not mean uploading: a rebuild whose layers are unchanged produces a new tag pointing at the
 # same digests, and `docker push` uploads nothing for layers the registry already has. The cost of a
@@ -101,6 +112,12 @@ steps:
             key: known_hosts
             target:
               env: PLUGIN_KNOWN_HOSTS
+
+# Waits for .woodpecker/ci.yaml (workflow name `ci`) to finish successfully. If ci is skipped by its own
+# `when` - it is not on a push to master, but a manual run of this workflow alone would skip it - this one is
+# the only thing standing between a commit and every agent pod in the dev cluster restarting onto it.
+depends_on:
+  - ci
 
 when:
   - event: push
