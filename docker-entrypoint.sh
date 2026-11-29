@@ -53,6 +53,43 @@ fi
 
 bash -lic 'pi update --extensions'
 
+# A global setting has to be written where a global setting is read from. `SettingsManager.getCacheWarmingMode`
+# (dist/core/settings-manager.js:738) reads `globalSettings` only, so a project `.pi/settings.json` cannot set
+# it, and settings.json is not mounted - it lives in the container layer and is created by the per-pod hook -
+# so the entrypoint is the only durable place for it.
+#
+# Measured on the installed releases before writing this: Pi's OWN default is already "idle"
+# (dist/core/settings-defaults.js:65 in both 1.6.1 and 1.7.0; the schema at settings-schema.js:277 defaults to
+# it; `getCacheWarmingMode` falls back to `SETTINGS_DEFAULTS.cacheWarming` when the key is absent). So an unset
+# key is idle, not streaming, and writing the key changes no behaviour today. It is written anyway for the same
+# reason the package is pinned: the value stops depending on what a future Pi release decides the default
+# should be. "idle" is the profile that also warms between agent runs; "off" is the one that warms nothing.
+#
+# Validated against the three literals the schema accepts (CACHE_WARMING_MODES = off|streaming|idle), because a
+# typo here would land in every pod's settings.json and be silently ignored by Pi, which is the worst shape of
+# this failure: configured, green, and doing nothing.
+PI_CACHE_WARMING_MODE=${PI_CACHE_WARMING_MODE:-idle}
+case "$PI_CACHE_WARMING_MODE" in
+	off | streaming | idle) ;;
+	*)
+		echo "error: PI_CACHE_WARMING_MODE='$PI_CACHE_WARMING_MODE' is not one of off, streaming, idle."
+		echo "       Pi validates this key against a literal union and ignores anything else, so it would look set."
+		exit 1
+		;;
+esac
+
+# Runs AFTER the hook, the pinned install and `pi update --extensions`, because those are the steps that
+# rewrite settings.json (re-running the hook unpinned was measured to replace the whole `packages` entry).
+# Merged with node - which the image has, and jq it does not - rather than rewritten, so the pin survives.
+# On a file node cannot parse this refuses instead of replacing it: destroying a pin is worse than skipping a
+# setting, and the exit code means the pod does not boot on a settings file nobody understands.
+PI_SETTINGS_PATH=${PI_SETTINGS_PATH:-${HOME:-/root}/.pi/agent/settings.json}
+export PI_SETTINGS_PATH PI_CACHE_WARMING_MODE
+if ! bash -lic 'node -e "const fs=require(\"fs\");const p=process.env.PI_SETTINGS_PATH;let d;try{d=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch(e){console.error(\"error: \"+p+\" is not readable JSON: \"+e.message+\" - refusing to write cacheWarming over it\");process.exit(1)};if(d.cacheWarming===process.env.PI_CACHE_WARMING_MODE){console.log(\"settings.json: cacheWarming already \"+d.cacheWarming)}else{d.cacheWarming=process.env.PI_CACHE_WARMING_MODE;fs.writeFileSync(p,JSON.stringify(d,null,2)+\"\\n\");console.log(\"settings.json: set cacheWarming=\"+d.cacheWarming)}"'; then
+	echo "error: could not set cacheWarming in ${PI_SETTINGS_PATH}; refusing to start with an unconfigured warming profile"
+	exit 1
+fi
+
 # Pi writes to the local (X11/xclip) clipboard when it can, which a container has no use for. OSC 52 is
 # what actually reaches a browser: Pi sends the copied text to the terminal, tmux passes it through
 # (allow-passthrough), and ttyd's client writes it into the browser clipboard.
