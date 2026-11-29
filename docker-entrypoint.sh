@@ -44,52 +44,198 @@ fi
 # declaration (measured: settings.json went from `...@roll-2026-11-27` back to the unpinned string), so this
 # must run after the hook, and the fleet-wide fix is still to pin the hook's own string in home-ops.
 #
-# A roll is then one act, not a race: move the tag (or set PI_ED_REF in the pod spec) and restart.
-PI_ED_REF=${PI_ED_REF:-roll-2026-11-27}
+# A roll is then one act, not a race: ship an image whose default names the exact pi-ed commit, restart.
+#
+# The default is a FULL 40-CHAR SHA, not a dated tag, and that is a deliberate change of position. Under the
+# rule pi-ed has adopted - a roll cuts a NEW dated tag and never force-moves one - a tag name buys nothing
+# over a sha: both are immutable once cut, and both still need a slopyphus commit plus an image build to move
+# the fleet, so neither route is cheaper. The sha is strictly safer on one axis: a tag default has to EXIST in
+# github.com/initialed85/pi-ed before this image deploys, or the existence check below exits 1 and all 18 pods
+# refuse to start. Naming a commit that is already on master removes that cross-repo ordering dependency.
+#
+# What the tag names are worth right now, measured 2026-11-29: roll-2026-11-27 and roll-2026-11-29 have BOTH
+# been force-moved (703a470 -> 4637a9a -> d9d5f3a), so three names resolved to one commit and none of them
+# identified a build. Do not pin any of them. A dated tag stays the human-facing name and belongs in the
+# commit message; the pod pins the object.
+#
+# The one thing a sha pin costs: it holds only while pi-ed keeps that commit reachable. A history rewrite on
+# master can orphan it and the pod then cannot fetch it, which the repair path below reports with the sha in
+# the message instead of a bare git fatal.
+#
+# Why this commit (2026-11-29, from pi-ed): it is the build that makes the gate authoritative over Pi's own
+# warming decision. An extension that throws currently falls back to Pi's decision (cache-warmer.js:220), and
+# this one also vetoes any decision made while the session is mid-turn (ctx.isIdle() false, or Pi's
+# continuationProbability >= 1), recording `agentActive` in the decision row. Measured by pi-ed: with `cost`
+# declared in models.json and no gate loaded, Pi warms on its own ~50 s after a turn; with the gate loaded in
+# `observe` it answers stop unconditionally and zero warm requests leave the pod. Pi's default
+# `cacheWarming: "streaming"` stops its warmer at settle (cache-warmer.js:145) and only asks mid-turn, so a
+# priced model warms nothing on this fleet until cacheWarming is also flipped to `idle`.
+# The previous default d9d5f3a stays reachable on both roll tags, so pods still running the last image are
+# not stranded by this bump.
+PI_ED_REF=${PI_ED_REF:-b75c58b32a8983a3f0303ddbffc8cb93feccb57f}
+
+# A pin has to be something pi can fetch. Measured 2026-11-29 against github.com/initialed85/pi-ed:
+#   short sha, cold clone        -> installs (the object is already in the fresh clone, no fetch needed)
+#   short sha, existing checkout -> `git fetch origin 4637a9a` = "fatal: couldn't find remote ref", exit 128
+#   full 40-char sha             -> works both ways (GitHub answers a reachable sha in want)
+#   tag / branch                 -> works both ways
+# So an abbreviated sha validates on the freshly-built pod you test on and breaks every pod that already
+# has a checkout - which is how 13 agent pods reached CrashLoopBackOff on 2026-11-29 with nothing but a git
+# fatal to read. Fail here instead, with the reason and the fix in the same line.
+case "$PI_ED_REF" in
+	"")
+	echo "error: PI_ED_REF is empty. Use a roll tag (roll-YYYY-MM-DD), a branch, or a full 40-char sha." >&2
+	exit 1
+	;;
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)
+	if printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{7,39}$'; then
+		echo "error: PI_ED_REF='$PI_ED_REF' is an abbreviated sha, and pi can only fetch a ref or a full 40-char sha."
+		echo "       On an existing checkout this fails with \"couldn't find remote ref\" and the pod will not start."
+		echo "       Use the roll tag (roll-YYYY-MM-DD) or the full sha: git -C <repo> rev-parse $PI_ED_REF" >&2
+		exit 1
+	fi
+	;;
+esac
+
+# Format is only half of it: a well-formed name that does not exist on the remote fails the install in the
+# same way, and `pi install` says so only with a git fatal. One ls-remote answers it up front and names the
+# rolls that do exist. Measured 2026-11-29: `--exit-code` returns 2 for a missing ref and 0 for a tag or
+# branch, so rc 2 is a definitive reject and anything else is left to pi. Skipped for a full 40-char sha,
+# which ls-remote cannot match (it filters ref names, not objects) but which pi can fetch.
+PI_ED_URL=${PI_ED_URL:-https://github.com/initialed85/pi-ed}
+if ! printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+	# `|| rc=$?` is not decoration: the script runs under `set -e`, so a bare non-zero git would kill the
+	# pod here with no message, which is the silent-failure class this check exists to remove.
+	rc=0
+	git ls-remote --exit-code --tags --heads "$PI_ED_URL" "$PI_ED_REF" >/dev/null 2>&1 || rc=$?
+	if [ "$rc" -eq 2 ]; then
+		echo "error: PI_ED_REF='$PI_ED_REF' does not exist on $PI_ED_URL."
+		echo "       available rolls: $(git ls-remote --tags "$PI_ED_URL" 2>/dev/null | awk '{print $2}' | sed 's|refs/tags/||' | tr '\n' ' ')"
+		echo "       if that list is empty this is a network failure, not a bad ref, and pi install will decide." >&2
+		exit 1
+	fi
+fi
+
 if ! bash -lic "pi install git:github.com/initialed85/pi-ed@${PI_ED_REF}"; then
 	echo "error: could not pin the pi-ed package to ${PI_ED_REF}; refusing to start on an unpinned source"
 	exit 1
 fi
 
+# Reconcile the checkout BEFORE asserting on it. Pi force-fetches tags in this step, which is what makes a
+# moved tag visible to a pod that already has it locally (measured by pi-ed: `pi update --extensions`
+# corrected their pod where `pi install` could not), so the check below judges the state the boots on.
 bash -lic 'pi update --extensions'
+
+# The shape and existence of the ref are not enough. Measured 2026-11-29 in a throwaway origin and confirmed
+# independently by pi-ed on a pod with a persistent clone: after a tag is force-moved upstream, a pod that
+# already has that tag locally checks out the OLD commit, and nothing complains.
+#
+#   git checkout roll-v1                  -> old commit, clean exit
+#   git fetch origin roll-v1              -> rc=0 and the local tag is NOT updated  <- why pi install cannot
+#                                             correct it: it resolves the name against the stale local tag
+#   git fetch --force --tags origin       -> local tag moves, checkout then gets the new commit
+#
+# So a pod can report the new tag and run the previous build, which is the silent version of the divergence
+# the pin exists to prevent. Compare what the remote says the ref IS against what landed, repair with a
+# forced tag fetch, and only then assert. Repair-first matters: hard-failing here would crash-loop the whole
+# fleet over a stale local tag when one fetch makes the pod correct.
+PI_ED_DIR=${PI_ED_DIR:-/root/.pi/agent/git/github.com/initialed85/pi-ed}
+remote_target() {
+	# ls-remote lists refs, so an abbreviated or full sha has no line to match: pi can still fetch a full
+	# 40-char sha, so treat the value itself as the target. Annotated tags peel, lightweight ones do not.
+	if printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{40}$'; then printf '%s' "$PI_ED_REF"; return 0; fi
+	local out
+	# One call, both patterns: `ls-remote <url> X` returns the TAG OBJECT sha for an annotated tag and never
+	# peels it, so asking for X alone would compare a tag-object sha against a commit and false-fail every
+	# pod. Measured 2026-11-29: annotated -> X gives the object, X^{} gives the commit; lightweight -> only X
+	# matches (the commit); branch -> only refs/heads/X. Prefer the peel, fall back to the plain line.
+	out=$(git ls-remote "$PI_ED_URL" "$PI_ED_REF" "$PI_ED_REF^{}" 2>/dev/null || true)
+	printf '%s\n' "$out" | awk -v want="$PI_ED_REF" '
+		$2 == "refs/tags/" want "^{}" { peeled = $1 }
+		$2 == "refs/tags/" want || $2 == "refs/heads/" want { plain = $1 }
+		END { print (peeled != "" ? peeled : plain) }'
+}
+
+if [ -d "$PI_ED_DIR/.git" ]; then
+	want=$(remote_target || true)
+	have=$(git -C "$PI_ED_DIR" rev-parse HEAD 2>/dev/null || true)
+	if [ -n "$want" ] && [ -n "$have" ] && [ "$want" != "$have" ]; then
+		echo "warn: pi-ed checkout is $(printf '%s' "$have" | cut -c1-7) but ${PI_ED_REF} is $(printf '%s' "$want" | cut -c1-7) remotely; force-fetching tags"
+		git -C "$PI_ED_DIR" fetch --force --tags origin >/dev/null 2>&1 || true
+		# --force --tags moves the stale local tag AND brings every ref on the remote, so a commit reachable
+		# from a branch or tag arrives with it (measured: a stale clone reached an absent sha this way). The
+		# by-name fetch is the belt for a commit that is reachable only as a sha, which GitHub answers and a
+		# local file:// origin refuses.
+		git -C "$PI_ED_DIR" fetch origin "$PI_ED_REF" >/dev/null 2>&1 || true
+		git -C "$PI_ED_DIR" -c advice.detachedHead=false checkout "$PI_ED_REF" >/dev/null 2>&1 || true
+		have=$(git -C "$PI_ED_DIR" rev-parse HEAD 2>/dev/null || true)
+		if [ "$want" != "$have" ]; then
+			echo "error: ${PI_ED_REF} still resolves to $(printf '%s' "$have" | cut -c1-7) locally and $(printf '%s' "$want" | cut -c1-7) remotely after a forced tag fetch."
+			echo "       the pod would report the pinned build while running a different one, so it will not start on it."
+			if printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{40}$'; then
+				echo "       a sha cannot be moved, so this means the commit is not reachable on $PI_ED_URL: it was"
+				echo "       rewritten away or never pushed. Pin a commit that is still on master, or fetch the object."
+			else
+				echo "       if ${PI_ED_REF} was force-moved, cut a new dated tag instead and pin that."
+			fi
+			exit 1
+		fi
+		echo "ok: pi-ed checkout corrected to ${have}"
+	fi
+fi
 
 # A global setting has to be written where a global setting is read from. `SettingsManager.getCacheWarmingMode`
 # (dist/core/settings-manager.js:738) reads `globalSettings` only, so a project `.pi/settings.json` cannot set
 # it, and settings.json is not mounted - it lives in the container layer and is created by the per-pod hook -
 # so the entrypoint is the only durable place for it.
 #
-# Measured on the installed releases before writing this: Pi's OWN default is already "idle"
-# (dist/core/settings-defaults.js:65 in both 1.6.1 and 1.7.0; the schema at settings-schema.js:277 defaults to
-# it; `getCacheWarmingMode` falls back to `SETTINGS_DEFAULTS.cacheWarming` when the key is absent). So an unset
-# key is idle, not streaming, and writing the key changes no behaviour today. It is written anyway for the same
-# reason the package is pinned: the value stops depending on what a future Pi release decides the default
-# should be. "idle" is the profile that also warms between agent runs; "off" is the one that warms nothing.
+# Measured with Pi's own `SettingsManager.create()` against fixture settings files on the release this image
+# ships, which is what corrected a wrong premise in the request for this change:
 #
-# Validated against the three literals the schema accepts (CACHE_WARMING_MODES = off|streaming|idle), because a
-# typo here would land in every pod's settings.json and be silently ignored by Pi, which is the worst shape of
-# this failure: configured, green, and doing nothing.
-PI_CACHE_WARMING_MODE=${PI_CACHE_WARMING_MODE:-idle}
-case "$PI_CACHE_WARMING_MODE" in
+#   file says cacheWarming="idle"      -> getCacheWarmingMode() = "idle"
+#   key absent                         -> getCacheWarmingMode() = "idle"      <- Pi's default IS idle (both
+#                                            1.6.1 and 1.7.0: settings-defaults.js:65, settings-schema.js:277),
+#                                            not streaming, so an unset key was already idle
+#   file says cacheWarming="streaming" -> getCacheWarmingMode() = "streaming"
+#   file says cacheWarming="off"       -> getCacheWarmingMode() = "off"        <- the value that warms nothing
+#   file says cacheWarming="warm"      -> getCacheWarmingMode() = "idle", errors = []   <- silently ignored
+#
+# So writing "idle" changes no behaviour today; it is written so the profile stops depending on what a future Pi
+# release decides the default should be, and so it is something an operator can read out of a pod. If the intent
+# is zero warm spend, the value is "off".
+#
+# Deliberately NOT named PI_SETTINGS_PATH or PI_CACHE_WARMING_MODE. Pi exports both names into the environment of
+# a running agent (measured in this pod: PI_SETTINGS_PATH=/root/.pi/agent/settings.json,
+# PI_CACHE_WARMING_MODE=idle, and neither is set by the image ENV nor by the home-ops pod spec, so they come
+# from Pi itself). Reading a name Pi owns means the write follows wherever Pi last said instead of where this
+# pod's HOME actually is - and that is not hypothetical: an earlier version of this block, tested with HOME
+# pointed at a fixture, wrote the real /root/.pi/agent/settings.json because PI_SETTINGS_PATH was already in the
+# environment. The names are ours so nothing else can move them.
+SLOPYPHUS_CACHE_WARMING_MODE=${SLOPYPHUS_CACHE_WARMING_MODE:-idle}
+case "$SLOPYPHUS_CACHE_WARMING_MODE" in
 	off | streaming | idle) ;;
 	*)
-		echo "error: PI_CACHE_WARMING_MODE='$PI_CACHE_WARMING_MODE' is not one of off, streaming, idle."
+		echo "error: SLOPYPHUS_CACHE_WARMING_MODE='$SLOPYPHUS_CACHE_WARMING_MODE' is not one of off, streaming, idle."
 		echo "       Pi validates this key against a literal union and ignores anything else, so it would look set."
 		exit 1
 		;;
 esac
 
-# Runs AFTER the hook, the pinned install and `pi update --extensions`, because those are the steps that
-# rewrite settings.json (re-running the hook unpinned was measured to replace the whole `packages` entry).
-# Merged with node - which the image has, and jq it does not - rather than rewritten, so the pin survives.
-# On a file node cannot parse this refuses instead of replacing it: destroying a pin is worse than skipping a
-# setting, and the exit code means the pod does not boot on a settings file nobody understands.
-PI_SETTINGS_PATH=${PI_SETTINGS_PATH:-${HOME:-/root}/.pi/agent/settings.json}
-export PI_SETTINGS_PATH PI_CACHE_WARMING_MODE
-if ! bash -lic 'node -e "const fs=require(\"fs\");const p=process.env.PI_SETTINGS_PATH;let d;try{d=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch(e){console.error(\"error: \"+p+\" is not readable JSON: \"+e.message+\" - refusing to write cacheWarming over it\");process.exit(1)};if(d.cacheWarming===process.env.PI_CACHE_WARMING_MODE){console.log(\"settings.json: cacheWarming already \"+d.cacheWarming)}else{d.cacheWarming=process.env.PI_CACHE_WARMING_MODE;fs.writeFileSync(p,JSON.stringify(d,null,2)+\"\\n\");console.log(\"settings.json: set cacheWarming=\"+d.cacheWarming)}"'; then
-	echo "error: could not set cacheWarming in ${PI_SETTINGS_PATH}; refusing to start with an unconfigured warming profile"
+# Runs AFTER the hook, the pinned install and `pi update --extensions`, because those are the steps that rewrite
+# settings.json (re-running the hook unpinned was measured to replace the whole `packages` entry). Merged with
+# node - the image has node and does not have jq - so the pin survives, and a file node cannot parse is refused
+# rather than overwritten: destroying a pin is worse than skipping a setting.
+#
+# The node step re-reads the file after writing and exits non-zero unless the key is actually on disk, because
+# "it printed a confident line" is not the acceptance property. An earlier version decided "already set" from
+# `d.cacheWarming === mode`, which is also true when both are undefined - it would report success while writing
+# nothing. A hasOwnProperty test plus a read-back closes that.
+SLOPYPHUS_SETTINGS_PATH="${SLOPYPHUS_SETTINGS_PATH:-${HOME:-/root}/.pi/agent/settings.json}"
+export SLOPYPHUS_SETTINGS_PATH SLOPYPHUS_CACHE_WARMING_MODE
+if ! bash -lic 'node -e "const fs=require(\"fs\");const p=process.env.SLOPYPHUS_SETTINGS_PATH;const want=process.env.SLOPYPHUS_CACHE_WARMING_MODE;let d;try{d=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch(e){console.error(\"error: \"+p+\" is not readable JSON: \"+e.message+\" - refusing to write cacheWarming over it\");process.exit(1)};if(!(\"cacheWarming\" in d)||d.cacheWarming!==want){d.cacheWarming=want;fs.writeFileSync(p,JSON.stringify(d,null,2)+\"\\n\")};let after;try{after=JSON.parse(fs.readFileSync(p,\"utf8\"))}catch(e){console.error(\"error: \"+p+\" cannot be re-read after the write: \"+e.message);process.exit(1)};if(!(\"cacheWarming\" in after)||after.cacheWarming!==want){console.error(\"error: \"+p+\" does not say cacheWarming=\"+want+\" after the write, it says \"+JSON.stringify(after.cacheWarming));process.exit(1)};if(!Array.isArray(after.packages)||after.packages.length===0){console.error(\"error: \"+p+\" lost its packages entry during the write\");process.exit(1)};console.log(\"settings.json: cacheWarming=\"+after.cacheWarming+\", packages=\"+JSON.stringify(after.packages))"'; then
+	echo "error: could not set cacheWarming in ${SLOPYPHUS_SETTINGS_PATH}; refusing to start with an unconfigured warming profile"
 	exit 1
 fi
-
 # Pi writes to the local (X11/xclip) clipboard when it can, which a container has no use for. OSC 52 is
 # what actually reaches a browser: Pi sends the copied text to the terminal, tmux passes it through
 # (allow-passthrough), and ttyd's client writes it into the browser clipboard.
