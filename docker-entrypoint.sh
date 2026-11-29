@@ -67,9 +67,15 @@ fi
 # this one also vetoes any decision made while the session is mid-turn (ctx.isIdle() false, or Pi's
 # continuationProbability >= 1), recording `agentActive` in the decision row. Measured by pi-ed: with `cost`
 # declared in models.json and no gate loaded, Pi warms on its own ~50 s after a turn; with the gate loaded in
-# `observe` it answers stop unconditionally and zero warm requests leave the pod. Pi's default
-# `cacheWarming: "streaming"` stops its warmer at settle (cache-warmer.js:145) and only asks mid-turn, so a
-# priced model warms nothing on this fleet until cacheWarming is also flipped to `idle`.
+# `observe` it answers stop unconditionally and zero warm requests leave the pod.
+#
+# The sentence that used to follow this one claimed Pi's default is `cacheWarming: "streaming"`, that its warmer
+# stops at settle and only asks mid-turn, and that a priced model therefore warmed nothing on this fleet until
+# cacheWarming was flipped to `idle`. That claim is retracted - pi-ed retracted it on 2026-11-29 after I measured
+# the default, and it is retracted here in the file that carried it, because a comment in an entrypoint is
+# something a future operator acts on. Measured against both releases this fleet ships: the default is `idle`
+# (1.6.0 dist/core/settings-defaults.js:60, 1.7.0 :64) and the schema default is that same literal
+# (settings-schema.js:266-268 and 277-279); `streaming` is opt-in. Nothing about this gate depends on a flip.
 # The previous default d9d5f3a stays reachable on both roll tags, so pods still running the last image are
 # not stranded by this bump.
 PI_ED_REF=${PI_ED_REF:-b75c58b32a8983a3f0303ddbffc8cb93feccb57f}
@@ -193,9 +199,10 @@ fi
 # ships, which is what corrected a wrong premise in the request for this change:
 #
 #   file says cacheWarming="idle"      -> getCacheWarmingMode() = "idle"
-#   key absent                         -> getCacheWarmingMode() = "idle"      <- Pi's default IS idle (both
-#                                            1.6.1 and 1.7.0: settings-defaults.js:65, settings-schema.js:277),
-#                                            not streaming, so an unset key was already idle
+#   key absent                         -> getCacheWarmingMode() = "idle"      <- Pi's default IS idle:
+#                                            settings-defaults.js:60 on 1.6.0 and :64 on 1.7.0, and the schema
+#                                            default is that same literal (settings-schema.js:266-268 and
+#                                            277-279). Not streaming. An unset key was already idle.
 #   file says cacheWarming="streaming" -> getCacheWarmingMode() = "streaming"
 #   file says cacheWarming="off"       -> getCacheWarmingMode() = "off"        <- the value that warms nothing
 #   file says cacheWarming="warm"      -> getCacheWarmingMode() = "idle", errors = []   <- silently ignored
