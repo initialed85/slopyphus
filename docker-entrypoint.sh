@@ -78,7 +78,34 @@ fi
 # (settings-schema.js:266-268 and 277-279); `streaming` is opt-in. Nothing about this gate depends on a flip.
 # The previous default d9d5f3a stays reachable on both roll tags, so pods still running the last image are
 # not stranded by this bump.
-PI_ED_REF=${PI_ED_REF:-b75c58b32a8983a3f0303ddbffc8cb93feccb57f}
+# >>> pin-guard (hack/pin-guard-test.sh lifts everything between these markers verbatim)
+# The default is a named constant rather than an inline literal so the provenance line and the
+# empty-key guard below can both quote it, and so a bump is one line instead of three.
+PI_ED_REF_DEFAULT=b75c58b32a8983a3f0303ddbffc8cb93feccb57f
+
+# Where the pin came from is as load-bearing as the pin. Home-ops now supplies PI_ED_REF as
+# pod-spec env (configMapKeyRef on the `config` configmap), which makes a new failure mode
+# reachable: the key exists and its value is empty. `${PI_ED_REF:-default}` treats empty exactly
+# like unset, so that pod boots happy, the gitops diff shows a pin, and the fleet runs whatever
+# sha this file was built with. Measured 2026-11-30 in the lifted harness: PI_ED_REF='' installed
+# b75c58b with no complaint. Fail loudly instead - a key that is present and empty is a mistake,
+# not a request for the default. `${VAR+x}` is the nounset-safe test for "set, even to empty";
+# the colon forms cannot tell those two states apart.
+if [ "${PI_ED_REF+x}" = x ] && [ -z "$PI_ED_REF" ]; then
+	echo "error: PI_ED_REF is set but empty: the key exists in the pod spec with no value." >&2
+	echo "       Refusing to fall back to the baked default ($PI_ED_REF_DEFAULT), because that is" >&2
+	echo "       the silent case - gitops reads as pinned while the pod runs an unverified build." >&2
+	echo "       Set it to a full 40-char sha, a roll tag (roll-YYYY-MM-DD) or a branch, or delete" >&2
+	echo "       the key entirely to ask for the baked default." >&2
+	exit 1
+fi
+
+if [ "${PI_ED_REF+x}" = x ]; then
+	PI_ED_REF_SOURCE=env
+else
+	PI_ED_REF_SOURCE="baked default"
+	PI_ED_REF=$PI_ED_REF_DEFAULT
+fi
 
 # A pin has to be something pi can fetch. Measured 2026-11-29 against github.com/initialed85/pi-ed:
 #   short sha, cold clone        -> installs (the object is already in the fresh clone, no fetch needed)
@@ -122,10 +149,16 @@ if ! printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{40}$'; then
 	fi
 fi
 
+# Printed after the format and existence guards and immediately before the install, so a `pin:`
+# line in a boot log always means "this value passed the guards and this pod installed it", never
+# "this value was considered". A refused value prints only its error. Greppable as `pi-ed@` like
+# the install lines it sits next to.
+echo "pin: pi-ed@${PI_ED_REF} (${PI_ED_REF_SOURCE})"
 if ! bash -lic "pi install git:github.com/initialed85/pi-ed@${PI_ED_REF}"; then
 	echo "error: could not pin the pi-ed package to ${PI_ED_REF}; refusing to start on an unpinned source"
 	exit 1
 fi
+# <<< pin-guard
 
 # Reconcile the checkout BEFORE asserting on it. Pi force-fetches tags in this step, which is what makes a
 # moved tag visible to a pod that already has it locally (measured by pi-ed: `pi update --extensions`
