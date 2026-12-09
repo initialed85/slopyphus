@@ -42,6 +42,14 @@ never enters the pane's grid, so the pane itself believes those rows are empty. 
 image occupies by printing them as ordinary blank lines, which advances the browser's cursor and the pane's grid
 together.
 
+The anchor path is the one exception: when an anchor is printed the image bytes are not forwarded at all, and the
+reservation is pi-tui's job. A direct relay-inserted blank line shifts the grid past pi-tui's internal cursor
+position (which tracks the image line as a single row), so every later line lands a few rows short of where it
+belongs - the duplicated status bar this file exists to avoid. pi-tui reserves the rows natively for the anchor
+line, exactly as it does for kitty images. The fallback path (anchor not printed: image size unreadable, or the
+anchor name could not be saved) forwards the bytes and the relay reserves the rows itself, because nothing else
+will.
+
 The row count mirrors the arithmetic the addon itself does rather than guessing at a layout. `addon-image`
 reads `width`/`height` as `N` cells, `Npx`, `N%` or `auto` (`IIPHeaderParser.toSize`), resolves them in
 `IIPHandler._resize`, and with `preserveAspectRatio` defaulting to 1 the width wins and the height is recomputed
@@ -227,10 +235,11 @@ class Rewriter:
                 out += anchor_line(name, n)
                 if self.inline:
                     out += wrapped
-                # Deliberately outside the wrapper. A newline tmux parses is a newline the pane's own grid
-                # keeps, which is what keeps the rows under a picture consistent when the pane redraws;
-                # inside the wrapper they would reach only whoever is looking.
-                out += reserve_newlines(n)
+                # Row reservation is pi-tui's job, not the relay's. The relay writes the anchor line (the
+                # token row); pi-tui is patched to recognise anchor lines and reserve the rows below them
+                # natively, the same way it reserves rows for kitty images. A newline the relay wrote here
+                # would shift the grid past pi-tui's internal cursor position, landing every later line a
+                # few rows short - the duplicated status bar / drift observed on a redraw.
                 self.stats["images"] += 1
                 self.stats["rows"] += n
                 self.stats["anchors"] += 1

@@ -113,7 +113,8 @@ RUN ttyd --version && ttyd --version | grep -q slopyphus
 RUN mkdir -p /usr/local/share/slopyphus
 COPY tools/tmux-osc-wrap.py /usr/local/share/slopyphus/tmux-osc-wrap.py
 COPY tools/pi-images.sh /usr/local/bin/pi-images
-RUN chmod 0755 /usr/local/share/slopyphus/tmux-osc-wrap.py /usr/local/bin/pi-images
+COPY tools/patch-pi-tui.js /usr/local/share/slopyphus/patch-pi-tui.js
+RUN chmod 0755 /usr/local/share/slopyphus/tmux-osc-wrap.py /usr/local/bin/pi-images /usr/local/share/slopyphus/patch-pi-tui.js
 
 # git, and the ssh client it drives, are hard runtime requirements of a pod, not build-time niceties:
 # docker-entrypoint-hook.sh does `git clone ssh://git@github.com/...` and `git pull` on the agent's own repo,

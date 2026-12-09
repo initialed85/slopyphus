@@ -269,6 +269,17 @@ case "$PI_PANE_MODE" in
 	;;
 esac
 
+# Patch pi-tui to recognise anchor lines written by tools/tmux-osc-wrap.py. The relay intercepts
+# OSC 1337 image sequences and writes a dim [[img:<name>:<rows>]] ANSI line instead of the bytes;
+# pi-tui does not know about that token and renders the line as ordinary text, so the rows below it are
+# never reserved and the picture sits on top of the rows the application owns. This is the duplicated
+# status bar / drift seen on every redraw. The patch is idempotent and runs on every pod start.
+PI_RELEASE="$(pi --version 2>/dev/null || true)"
+if [ -n "$PI_RELEASE" ]; then
+    PI_TUI_DIST="${HOME:-/root}/.pi/agent/install/releases/${PI_RELEASE}/node_modules/@earendil-works/pi-tui/dist"
+    node /usr/local/share/slopyphus/patch-pi-tui.js "$PI_TUI_DIST" || echo "warn: pi-tui anchor patch skipped (layout may have changed)"
+fi
+
 # shellcheck disable=SC2016
 tmux new-session -d -s "${NAME}" -c "/workspace/${NAME}" -- bash -lic "${PI_COMMAND} -c --name ${NAME} --model ${MODEL?MODEL env var empty or unset} || sleep 10" &
 
