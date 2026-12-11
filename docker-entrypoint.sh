@@ -280,6 +280,41 @@ if [ -n "$PI_RELEASE" ]; then
     node /usr/local/share/slopyphus/patch-pi-tui.js "$PI_TUI_DIST" || echo "warn: pi-tui anchor patch skipped (layout may have changed)"
 fi
 
+# Activate the leakscan secret-scan hooks before the agent session starts, so every commit an agent makes is
+# scanned. home-ops hack/leakscan wraps betterleaks (baked into the image above); its pre-commit hook scans
+# the staged diff and its commit-msg hook scans the message. The commit-msg hook is the one that matters most:
+# betterleaks' git-history mode never reads commit messages, so without it a secret typed into a message is
+# invisible - which is exactly the class that leaked the rooter key. core.hooksPath alone does not stop
+# `git commit --no-verify`, so the image also ships a git wrapper (/usr/local/bin/git) that refuses the flag
+# and its short form -n; an agent cannot bypass the scan.
+#
+# `leakscan install` is idempotent (it rewrites the same two hook scripts and re-points core.hooksPath), so a
+# pod that restarts re-establishes them rather than failing. It runs here, after the entrypoint's own git
+# operations (clone/pull/ls-remote/pi install), because those create no commits and are unaffected; the first
+# commit that matters is an agent's, inside the tmux session started below.
+#
+# Fatal on failure, like the pi-ed pin and cacheWarming blocks above: a pod that cannot install its secret
+# scan would run unscanned, which is the failure this whole control exists to prevent. Better a crash-loop
+# with a loud message than a silent pod that leaks a key. The read-back verifies the outcome rather than
+# trusting "install printed a confident line" - the same discipline as the settings.json write.
+LEAKSCAN_DIR=/usr/local/share/slopyphus/leakscan
+LEAKSCAN_HOOKS="${HOME:-/root}/.config/leakscan/hooks"
+if [ ! -x "$LEAKSCAN_DIR/leakscan" ]; then
+	echo "error: $LEAKSCAN_DIR/leakscan is missing from the image; refusing to start unscanned." >&2
+	echo "       the Dockerfile COPYs tools/leakscan here; a pod without it has a broken image." >&2
+	exit 1
+fi
+if ! bash -lic "$LEAKSCAN_DIR/leakscan install $LEAKSCAN_HOOKS"; then
+	echo "error: leakscan install failed; refusing to start without the pre-commit and commit-msg secret scan." >&2
+	exit 1
+fi
+hooks_path=$(git config --global core.hooksPath || true)
+if [ -z "$hooks_path" ] || [ ! -x "$hooks_path/pre-commit" ] || [ ! -x "$hooks_path/commit-msg" ]; then
+	echo "error: core.hooksPath='$hooks_path' does not resolve to executable leakscan hooks after install." >&2
+	exit 1
+fi
+echo "leakscan: hooks active at $hooks_path (pre-commit + commit-msg); --no-verify guarded by /usr/local/bin/git"
+
 # shellcheck disable=SC2016
 tmux new-session -d -s "${NAME}" -c "/workspace/${NAME}" -- bash -lic "${PI_COMMAND} -c --name ${NAME} --model ${MODEL?MODEL env var empty or unset} || sleep 10" &
 

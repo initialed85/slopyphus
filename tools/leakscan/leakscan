@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# leakscan - home-ops secret scanning wrapper around betterleaks.
+#
+# Why a wrapper: two measured properties of betterleaks (2026-12-11, v2.0.0-rc.19)
+# force this design. See README.md for the evidence and how to reproduce it.
+#
+#   1. `-c` REPLACES the embedded default rule set instead of merging with it, so
+#      running only our house rules would silently drop every upstream detector.
+#      We therefore run betterleaks twice and UNION the findings.
+#   2. `betterleaks git` never reads commit messages, so a secret that only ever
+#      existed in a message is invisible to history mode. We scan messages
+#      separately (`messages`, and `history` runs both).
+#
+# Because the two passes overlap heavily (measured: 9 of 14 house findings on
+# clusters/ were already flagged by the built-ins at the same path+line), the
+# union is de-duplicated by (path, line) so house rules add coverage instead of
+# noise.
+#
+# Exit codes: 0 = clean, 1 = findings, 2 = usage/config error.
+#
+# Subcommands:
+#   staged                 scan the staged diff            (pre-commit hook)
+#   msg [FILE]             scan a commit message          (commit-msg hook)
+#   fs PATH...             scan working-tree files
+#   history [REPO]         full git history + all commit messages (CI / nightly)
+#   messages [REPO]        retroactive scan of commit messages only
+#   known-refresh          build a 0600 rule file from live cluster secrets
+#   install [DIR]          write hooks to DIR and point core.hooksPath at it
+#   config-check           validate the house rules
+
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOUSE_RULES="$SELF_DIR/rules/house.toml"
+ALLOWLIST="${LEAKSCAN_ALLOWLIST:-$SELF_DIR/allowlist.txt}"
+VERSION_TESTED="v2.0.0-rc.19"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/leakscan.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+say() { printf 'leakscan: %s\n' "$*" >&2; }
+die() { say "$*"; exit 2; }
+
+resolve_bin() {
+  if [ -n "${LEAKSCAN_BIN:-}" ] && [ -x "${LEAKSCAN_BIN:-}" ]; then printf '%s' "$LEAKSCAN_BIN"; return 0; fi
+  if command -v betterleaks >/dev/null 2>&1; then command -v betterleaks; return 0; fi
+  local p
+  for p in /usr/local/bin/betterleaks /opt/leakscan/bin/betterleaks "$HOME/.local/bin/betterleaks"; do
+    [ -x "$p" ] && { printf '%s' "$p"; return 0; }
+  done
+  return 1
+}
+BIN="$(resolve_bin)" || die "betterleaks not found. Set LEAKSCAN_BIN, or install it (see README.md)."
+
+# Pass 2 config: house rules + optionally runtime known values. Both are plain
+# [[rules]] arrays, so concatenation is valid TOML (verified with config check).
+pass2_config() {
+  local out="$WORK/pass2.toml"
+  : > "$out"
+  [ -r "$HOUSE_RULES" ] && cat "$HOUSE_RULES" >> "$out"
+  if [ -n "${LEAKSCAN_KNOWN:-}" ] && [ -r "${LEAKSCAN_KNOWN:-}" ]; then
+    cat "$LEAKSCAN_KNOWN" >> "$out"
+  elif [ -r "$SELF_DIR/known.toml" ]; then
+    cat "$SELF_DIR/known.toml" >> "$out"
+  fi
+  [ -s "$out" ] && printf '%s' "$out" || printf ''
+}
+
+ignore_args() { [ -r "$ALLOWLIST" ] && printf '%s\n' "--ignore-file" "$ALLOWLIST"; }
+
+# Merge two JSONL finding files, dropping pass-2 findings whose (path,line) the
+# built-ins already reported. Prints one line per unique finding.
+merge_jsonl() {
+  python3 - "$WORK/p1.jsonl" "$WORK/p2.jsonl" <<'PY'
+import json, sys
+def load(p):
+    out = []
+    try:
+        for l in open(p, encoding="utf-8", errors="replace"):
+            if not l.strip():
+                continue
+            d = json.loads(l)
+            f = d.get("finding") if isinstance(d, dict) else None
+            if f:
+                out.append(f)
+    except FileNotFoundError:
+        pass
+    return out
+p1, p2 = load(sys.argv[1]), load(sys.argv[2])
+seen = set()
+for f in p1:
+    loc = f.get("location", {}) or {}
+    seen.add((loc.get("path"), loc.get("start_line")))
+uniq2 = []
+for f in p2:
+    loc = f.get("location", {}) or {}
+    k = (loc.get("path"), loc.get("start_line"))
+    if k in seen:
+        continue
+    seen.add(k)
+    uniq2.append(f)
+for f in p1 + uniq2:
+    loc = f.get("location", {}) or {}
+    print(json.dumps({
+        "rule_id": f.get("rule_id"),
+        "path": loc.get("path"),
+        "line": loc.get("start_line"),
+        "confidence": f.get("confidence", ""),
+        "description": (f.get("description") or "")[:120],
+    }))
+print(f"# deduped: {len(p1)} built-in + {len(p2)} house -> {len(p1)+len(uniq2)} unique "
+      f"({len(p2)-len(uniq2)} cross-pass duplicates dropped)", file=sys.stderr)
+PY
+}
+
+# scan_stream FILE LABEL - both passes over a file. Returns 1 if any finding.
+scan_stream() {
+  local file="$1" label="${2:-input}" rc=0
+  local ig; mapfile -t ig < <(ignore_args)
+  : > "$WORK/p1.jsonl"; : > "$WORK/p2.jsonl"
+
+  "$BIN" stdin --no-color --redact --jsonl -o "$WORK/p1.jsonl" "${ig[@]}" < "$file" > "$WORK/p1.log" 2>&1
+  [ $? -ne 0 ] && rc=1
+
+  local cfg; cfg="$(pass2_config)"
+  if [ -n "$cfg" ]; then
+    "$BIN" stdin --no-color --redact --jsonl -o "$WORK/p2.jsonl" -c "$cfg" "${ig[@]}" < "$file" > "$WORK/p2.log" 2>&1
+    [ $? -ne 0 ] && rc=1
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    merge_jsonl "$WORK/p1.jsonl" "$WORK/p2.jsonl" > "$WORK/merged.txt" 2> "$WORK/merge.log"
+    grep -E 'deduped' "$WORK/merge.log" >&2 || true
+    local n; n="$(grep -c '^{' "$WORK/merged.txt" 2>/dev/null || echo 0)"
+    if [ "${n:-0}" -gt 0 ]; then
+      say "$n finding(s) in $label:"
+      python3 -c "
+import json,sys
+for l in open('$WORK/merged.txt'):
+    l=l.strip()
+    if not l.startswith('{'): continue
+    d=json.loads(l)
+    print(f\"    {d['path']}:{d['line']}  [{d['rule_id']}] conf={d['confidence']}  {d['description']}\", file=sys.stderr)
+"
+      return 1
+    fi
+  else
+    # Fallback: no python3, so no de-duplication. Union of raw logs.
+    cat "$WORK/p1.log" "$WORK/p2.log" 2>/dev/null | grep -E 'WRN|ERR' >&2 || true
+    grep -qE 'WRN leaks found' "$WORK/p1.log" "$WORK/p2.log" 2>/dev/null && return 1
+    say "python3 unavailable: findings not de-duplicated"
+    return 0
+  fi
+  return $rc
+}
+
+cmd_staged() {
+  git rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository"
+  local diff="$WORK/staged.patch"
+  if git diff --cached --quiet 2>/dev/null; then
+    say "nothing staged; clean"
+    return 0
+  fi
+  git diff --cached > "$diff"
+  say "scanning staged diff ($(wc -l < "$diff" | tr -d ' ') lines)"
+  scan_stream "$diff" "staged"
+}
+
+cmd_msg() {
+  local file="${1:-}" clean="$WORK/msg.clean"
+  if [ -z "$file" ]; then
+    [ -t 0 ] && die "usage: leakscan msg <message-file>"
+    file="$WORK/msg.raw"; cat > "$file"
+  elif [ ! -r "$file" ]; then
+    die "cannot read message file: $file"
+  fi
+  # Drop git's '#' comment lines so the template does not pollute the scan.
+  grep -v '^#' "$file" > "$clean" 2>/dev/null || cp "$file" "$clean"
+  say "scanning commit message"
+  scan_stream "$clean" "commit-message"
+}
+
+# scan_target - run betterleaks' own mode (fs/git) over a path, both passes.
+scan_target() {
+  local mode="$1" target="$2" rc=0 ig cfg
+  local -a ig
+  mapfile -t ig < <(ignore_args)
+  : > "$WORK/p1.jsonl"; : > "$WORK/p2.jsonl"
+
+  "$BIN" "$mode" --no-color --redact --jsonl -o "$WORK/p1.jsonl" "${ig[@]}" "$target" > "$WORK/p1.log" 2>&1
+  [ $? -ne 0 ] && rc=1
+  cfg="$(pass2_config)"
+  if [ -n "$cfg" ]; then
+    "$BIN" "$mode" --no-color --redact --jsonl -o "$WORK/p2.jsonl" -c "$cfg" "${ig[@]}" "$target" > "$WORK/p2.log" 2>&1
+    [ $? -ne 0 ] && rc=1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    merge_jsonl "$WORK/p1.jsonl" "$WORK/p2.jsonl" > "$WORK/merged.txt" 2> "$WORK/merge.log"
+    grep -E 'deduped' "$WORK/merge.log" >&2 || true
+    python3 -c "
+import json,sys
+n=0
+for l in open('$WORK/merged.txt'):
+    l=l.strip()
+    if not l.startswith('{'): continue
+    d=json.loads(l); n+=1
+    print(f\"    {d['path']}:{d['line']}  [{d['rule_id']}] conf={d['confidence']}  {d['description']}\", file=sys.stderr)
+sys.exit(1 if n else 0)
+" || rc=1
+  fi
+  return $rc
+}
+
+cmd_fs() {
+  [ $# -ge 1 ] || die "usage: leakscan fs PATH..."
+  local rc=0 p
+  for p in "$@"; do
+    [ -e "$p" ] || { say "no such path: $p"; rc=2; continue; }
+    say "scanning $p"
+    scan_target fs "$p" || rc=1
+  done
+  return $rc
+}
+
+cmd_history() {
+  local repo="${1:-.}" rc=0
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $repo"
+  say "scanning git history of $repo (files and patches)"
+  scan_target git "$repo" || rc=1
+  say "history mode does not read commit messages; scanning them separately"
+  cmd_messages "$repo" || rc=1
+  return $rc
+}
+
+cmd_messages() {
+  local repo="${1:-.}" buf="$WORK/messages.txt"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $repo"
+  # Commit hash first so a finding can be traced to the commit carrying it.
+  git -C "$repo" log --all --format='%H%x09%B' > "$buf" 2>/dev/null || { say "no commits"; return 0; }
+  [ -s "$buf" ] || { say "no commits"; return 0; }
+  say "scanning $(wc -l < "$buf" | tr -d ' ') commit-message lines (retroactive)"
+  scan_stream "$buf" "messages"
+}
+
+cmd_known_refresh() {
+  command -v python3 >/dev/null 2>&1 || die "python3 required for known-refresh"
+  local out="${LEAKSCAN_KNOWN:-$WORK/known.toml}"
+  python3 "$SELF_DIR/gen_known.py" --out "$out" || die "gen_known.py failed"
+  say "known values written to $out (0600 - never commit it)"
+}
+
+cmd_install() {
+  local dir="${1:-$HOME/.config/leakscan/hooks}"
+  mkdir -p "$dir" || die "cannot create $dir"
+  cat > "$dir/pre-commit" <<EOF
+#!/usr/bin/env bash
+# installed by: leakscan install - scans staged changes for secrets
+set -uo pipefail
+BIN="\${LEAKSCAN:-$SELF_DIR/leakscan}"
+"\$BIN" staged || {
+  echo "leakscan: staged changes contain something that looks like a secret." >&2
+  echo "leakscan: false positive? add its fingerprint to allowlist.txt:" >&2
+  echo "            betterleaks fingerprint <<< '<value>' >> allowlist.txt" >&2
+  exit 1
+}
+EOF
+  cat > "$dir/commit-msg" <<EOF
+#!/usr/bin/env bash
+# installed by: leakscan install - scans the commit MESSAGE.
+# This is the hook that matters: betterleaks git history mode never reads
+# messages, so without this nothing catches a secret in a message.
+set -uo pipefail
+BIN="\${LEAKSCAN:-$SELF_DIR/leakscan}"
+"\$BIN" msg "\$1" || {
+  echo "leakscan: the commit MESSAGE contains something that looks like a secret." >&2
+  echo "leakscan: amend it (git commit --amend) before pushing." >&2
+  exit 1
+}
+EOF
+  chmod +x "$dir/pre-commit" "$dir/commit-msg"
+  git config --global core.hooksPath "$dir" || die "git config --global failed"
+  say "installed hooks in $dir; core.hooksPath=$(git config --global core.hooksPath)"
+}
+
+cmd_config_check() { "$BIN" config check "$HOUSE_RULES"; }
+
+# ---------------------------------------------------------------------------
+# Baseline diffing.
+#
+# home-ops already commits secrets by design (see README.md), so a scan that
+# fails on *any* finding is permanently red and therefore ignored. A finding is
+# identified by betterleaks' own value fingerprint (sha256 of the secret) plus
+# its rule id, which is stable when a file moves or a line shifts. `--redact`
+# keeps the fingerprint and replaces the value, so a committed baseline of
+# fingerprints discloses nothing: new secret -> new fingerprint -> fails.
+# ---------------------------------------------------------------------------
+
+# Count non-blank lines, printing 0 for a missing or empty file.
+#
+# Not `grep -c . f || echo 0`: grep prints "0" AND exits 1 when nothing matched, so
+# the fallback fires as well and the variable becomes "0\n0". That broke the
+# arithmetic test in baseline-check on the first live nightly run (2026-12-11),
+# which logged "[: 0 0: integer expected" while still reporting clean.
+count_lines() {
+  local f="$1" n
+  [ -r "$f" ] || { printf '0'; return 0; }
+  n=$(awk 'NF { c++ } END { print c + 0 }' "$f")
+  printf '%s' "${n:-0}"
+}
+
+# Print "rule_id<TAB>fingerprint" per unique finding across the given JSONL files.
+emit_findings() {
+  python3 - "$@" <<'PY'
+import json, sys
+seen = set()
+for p in sys.argv[1:]:
+    try:
+        fh = open(p, encoding="utf-8", errors="replace")
+    except OSError:
+        continue
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            f = d.get("finding") if isinstance(d, dict) else None
+            if not f:
+                continue
+            fp = (f.get("match") or {}).get("fingerprint")
+            if not fp:
+                continue
+            seen.add((f.get("rule_id") or "?", fp))
+for rid, fp in sorted(seen):
+    print(f"{rid}\t{fp}")
+PY
+}
+
+# Run both passes over a repo: git history (files+patches) AND commit messages,
+# because history mode cannot see messages. Leaves JSONL in $WORK.
+collect_repo() {
+  local repo="$1" cfg ig
+  local -a ig; mapfile -t ig < <(ignore_args)
+  cfg="$(pass2_config)"
+  rm -f "$WORK"/*.jsonl
+  git -C "$repo" log --all --format='%H%x09%B' > "$WORK/messages.txt" 2>/dev/null || : > "$WORK/messages.txt"
+
+  "$BIN" git --no-color --redact --jsonl -o "$WORK/g1.jsonl" "${ig[@]}" "$repo" >/dev/null 2>&1
+  if [ -n "$cfg" ]; then
+    "$BIN" git --no-color --redact --jsonl -o "$WORK/g2.jsonl" -c "$cfg" "${ig[@]}" "$repo" >/dev/null 2>&1
+  fi
+  if [ -s "$WORK/messages.txt" ]; then
+    "$BIN" stdin --no-color --redact --jsonl -o "$WORK/m1.jsonl" "${ig[@]}" < "$WORK/messages.txt" >/dev/null 2>&1
+    if [ -n "$cfg" ]; then
+      "$BIN" stdin --no-color --redact --jsonl -o "$WORK/m2.jsonl" -c "$cfg" "${ig[@]}" < "$WORK/messages.txt" >/dev/null 2>&1
+    fi
+  fi
+  ls "$WORK"/*.jsonl 2>/dev/null || true
+}
+
+cmd_findings() {
+  local paths=("$@") cfg ig
+  [ ${#paths[@]} -eq 0 ] && paths=(.)
+  local -a ig; mapfile -t ig < <(ignore_args)
+  cfg="$(pass2_config)"
+  rm -f "$WORK"/*.jsonl
+  "$BIN" fs --no-color --redact --jsonl -o "$WORK/f1.jsonl" "${ig[@]}" "${paths[@]}" >/dev/null 2>&1
+  if [ -n "$cfg" ]; then
+    "$BIN" fs --no-color --redact --jsonl -o "$WORK/f2.jsonl" -c "$cfg" "${ig[@]}" "${paths[@]}" >/dev/null 2>&1
+  fi
+  emit_findings "$WORK"/*.jsonl
+}
+
+cmd_baseline_check() {
+  local baseline="${1:-$SELF_DIR/baseline.txt}" repo="${2:-.}"
+  command -v python3 >/dev/null 2>&1 || die "python3 required for baseline-check"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $repo"
+
+  local files; files="$(collect_repo "$repo")"
+  [ -n "$files" ] || die "scan produced no findings files"
+  # shellcheck disable=SC2086
+  emit_findings $files > "$WORK/current.txt"
+
+  local cur; cur="$(count_lines "$WORK/current.txt")"
+  say "current findings: $cur (rule+value-fingerprint pairs)"
+
+  if [ ! -r "$baseline" ]; then
+    say "no baseline at $baseline - treating every finding as new"
+    cat "$WORK/current.txt" >&2
+    return 1
+  fi
+  # Count data lines only: the baseline carries '#' comments, and reporting 134
+  # when there are 131 entries misstates the denominator.
+  # The baseline carries '#' comments, which are not entries.
+  local base_n; base_n="$(grep -v '^#' "$baseline" 2>/dev/null | awk 'NF { c++ } END { print c + 0 }')"
+  say "baseline: $base_n entries from $baseline"
+
+  python3 - "$WORK/current.txt" "$baseline" <<'PY' > "$WORK/new.txt"
+import sys
+cur = {l.rstrip("\n") for l in open(sys.argv[1]) if l.strip()}
+base = {l.rstrip("\n") for l in open(sys.argv[2]) if l.strip() and not l.startswith("#")}
+for row in sorted(cur - base):
+    print(row)
+PY
+  local new_n; new_n="$(count_lines "$WORK/new.txt")"
+  if [ "${new_n:-0}" -gt 0 ]; then
+    say "$new_n NEW finding(s) not in the baseline:"
+    sed 's/^/    /' "$WORK/new.txt" >&2
+    say "if these are accepted, add them to $baseline (fingerprints only, never values)"
+    return 1
+  fi
+  # Findings that disappeared are worth knowing about too, but not a failure.
+  local gone_n; gone_n="$(python3 - "$WORK/current.txt" "$baseline" <<'PY'
+import sys
+cur = {l.rstrip("\n") for l in open(sys.argv[1]) if l.strip()}
+base = {l.rstrip("\n") for l in open(sys.argv[2]) if l.strip() and not l.startswith("#")}
+print(len(base - cur))
+PY
+)"
+  say "clean: no new findings ($gone_n baseline entries no longer present)"
+  return 0
+}
+
+cmd_write_baseline() {
+  local repo="${1:-.}" baseline="${2:-$SELF_DIR/baseline.txt}"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository: $repo"
+  local files; files="$(collect_repo "$repo")"
+  [ -n "$files" ] || die "scan produced no findings files"
+  # shellcheck disable=SC2086
+  { echo "# leakscan baseline - generated $(date -u +%Y-%m-%dT%H:%MZ) from $repo";
+    echo "# rule_id<TAB>sha256-of-the-secret-value. Fingerprints only: --redact keeps";
+    echo "# the fingerprint and hides the value, so this file discloses nothing.";
+    emit_findings $files; } > "$baseline.tmp" || die "could not write baseline"
+  mv "$baseline.tmp" "$baseline"
+  say "wrote $(grep -vc '^#' "$baseline" | tr -d ' ') baseline entries to $baseline"
+}
+
+usage() { sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    staged)        cmd_staged "$@" ;;
+    msg)           cmd_msg "$@" ;;
+    fs)            cmd_fs "$@" ;;
+    history)       cmd_history "$@" ;;
+    messages)      cmd_messages "$@" ;;
+    known-refresh) cmd_known_refresh "$@" ;;
+    install)       cmd_install "$@" ;;
+    config-check)  cmd_config_check "$@" ;;
+    findings)      cmd_findings "$@" ;;
+    baseline-check) cmd_baseline_check "$@" ;;
+    write-baseline) cmd_write_baseline "$@" ;;
+    -h|--help|help) usage ;;
+    "")            usage; exit 2 ;;
+    *)             say "unknown command: $cmd"; usage; exit 2 ;;
+  esac
+}
+
+main "$@"

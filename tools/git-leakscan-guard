@@ -1,0 +1,78 @@
+#!/bin/bash
+# git wrapper: deny --no-verify (and its short form -n) so agent-initiated commits
+# cannot skip the leakscan hooks.
+#
+# The fleet's rule (home-ops hack/leakscan/README.md, "agents must not use --no-verify")
+# needs enforcement at the git level: core.hooksPath alone does not stop `git commit
+# --no-verify`, which skips hooks entirely. Measured 2026-12-11: `git commit -n` is the
+# short form of --no-verify and skips hooks identically, so both spellings are refused.
+#
+# This wrapper sits at /usr/local/bin/git (ahead of /usr/bin/git on PATH) and refuses
+# the flag unless the caller sets SLOPYPHUS_ALLOW_NO_VERIFY=1, the human escape hatch
+# for genuine emergencies (a broken hook blocking an urgent fix). Every other git
+# invocation passes through untouched.
+#
+# Why a wrapper and not a git config: there is no git setting that makes --no-verify
+# an error. The flag is parsed by the builtin commit path before hooks run, so the
+# only place to refuse it is in front of git itself.
+#
+# Subcommand-aware on purpose: `-n` means --no-verify only for `commit`; elsewhere it
+# is a different flag (or invalid), so rejecting it globally would break unrelated
+# commands. --no-verify is only meaningful for commit and merge, so those are the two
+# subcommands scanned. Message values (-m/-F/--message/--file) are skipped so a commit
+# message that happens to contain "-n" is not mistaken for the flag, and everything
+# after `--` is a pathspec, not an option.
+
+REAL_GIT=/usr/bin/git
+
+# Find the subcommand: first argument that is not a global option. Git's global options
+# that take a separate value are -c and -C (and --exec-path etc. with =), so those are
+# skipped as pairs.
+subcmd=""
+prev_global=0
+for arg in "$@"; do
+	if [ "$prev_global" -eq 1 ]; then
+		prev_global=0
+		continue
+	fi
+	case "$arg" in
+		# -c and -C take the next argument as their value; skip it.
+		-c | -C) prev_global=1; continue ;;
+		# Combined forms (-ckey=val, -Cdir) carry the value inline.
+		-c=* | -C*) continue ;;
+		# Other global options use the --opt=value form; --exec-path can stand alone
+		# but is never followed by a subcommand in practice.
+		--*=* | --*) continue ;;
+		-*) continue ;;
+		*) subcmd="$arg"; break ;;
+	esac
+done
+
+case "$subcmd" in
+	commit | merge)
+		skip_next=0
+		for arg in "$@"; do
+			if [ "$skip_next" -eq 1 ]; then
+				skip_next=0
+				continue
+			fi
+			case "$arg" in
+				--) break ;; # everything after -- is a pathspec, never an option
+				-m | -F | --message | --file) skip_next=1; continue ;;
+				--no-verify* | -n)
+					if [ -n "${SLOPYPHUS_ALLOW_NO_VERIFY:-}" ]; then
+						break
+					fi
+					echo "git: --no-verify (and its short form -n) is refused on this pod." >&2
+					echo "     The leakscan pre-commit and commit-msg hooks must run on agent commits." >&2
+					echo "     If a hook is genuinely broken and you must bypass it, set" >&2
+					echo "     SLOPYPHUS_ALLOW_NO_VERIFY=1 for that one command and report the hook" >&2
+					echo "     breakage to home-ops afterwards." >&2
+					exit 1
+					;;
+			esac
+		done
+		;;
+esac
+
+exec "$REAL_GIT" "$@"

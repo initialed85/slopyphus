@@ -1,0 +1,42 @@
+# allowlist.txt - value fingerprints that leakscan deliberately does NOT report.
+#
+# Format: one SHA-256 value fingerprint per line (betterleaks fingerprint), '#'
+# comments allowed. Generate a fingerprint with:
+#
+#     betterleaks fingerprint <<< '<value>'
+#
+# WHY FINGERPRINTS AND NOT THE VALUES: a rules or allowlist file that contains a
+# real secret is just another copy of that secret, in git, forever. A SHA-256
+# fingerprint of a high-entropy value is one-way in practice. That matters here:
+# the front-door key we rotated on 2026-12-11 had already leaked once by being
+# committed, and the fix must not be "commit it somewhere else".
+#
+# CAVEAT: plain SHA-256 is only safe for high-entropy values. For a low-entropy
+# secret (a password someone can guess) the fingerprint is brute-forceable - use
+# BETTERLEAKS_FINGERPRINT_HMAC_KEY / --hmac-key and commit only the HMACs.
+#
+# Every entry below is a value that is ALREADY committed in this repo and is
+# accepted as such until home-ops moves to bao + External Secrets Operator. They
+# are pinned by fingerprint, not by rule id, so a NEW key of the same shape is
+# still reported - that is the point of pinning the value rather than the class.
+
+# rooter front-door API key (sk-root..., 58 chars). Committed in two places:
+#   clusters/dev/applications/edgpt/secret-edgpt.yaml:12
+#   clusters/dev/applications/slopyphus/configmap-credentials.yaml:68
+# Both are manifests the apps read at deploy time, so the value has to be in git
+# under the current (pre-bao) design. See clusters/dev/applications/rooter/README.md.
+1a972d82a84b2a31a9ed3cd71d2fe1d9d46efb72ed7d72ae2a3f8847973aa693
+
+# OpenRouter key (sk-or-v1..., 73 chars) in
+#   clusters/dev/applications/slopyphus/configmap.yaml:16
+1dd81c7ff0d6c926bf436b8887d709d0bb22f4291e994d40c02e19379a9f0c33
+
+# betterleaks' own README example tokens, used as fixtures by the anti-vacuity
+# self-test in .woodpecker/secret-scan.yaml - the step that plants a secret and
+# asserts it is caught. They are well-formed enough to match the built-in github-pat
+# rule, which is exactly what a fixture has to do, and they are not credentials
+# belonging to anyone. Verified by fingerprinting the literal strings: ...zA5 ->
+# c436cee6..., ...zA6 -> 7df5832e.... The nightly job reported both as NEW on its
+# first run against full history; that is the allowlist doing its job, not a leak.
+c436cee6879ff8dca3fdc44ebc06b98eedcd6a26e541e8c73f69ccc1c811778b
+7df5832e19ec12ca678b649eeba9215ca4a708023d2ca1f97b0d89c6bd37b78b

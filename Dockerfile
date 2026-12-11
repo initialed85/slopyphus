@@ -143,6 +143,70 @@ RUN apt update && \
 # read.
 RUN git --version && ssh -V
 
+# betterleaks: the secret scanner that home-ops' leakscan wraps (hack/leakscan/ in home-ops).
+# Baked into the agent image so every pod can run its own pre-commit and commit-msg hooks, and so the
+# nightly secret-scan CronJob finds it on PATH instead of downloading at scan time.
+#
+# Three gotchas that each cost home-ops a cycle (measured 2026-12-11):
+#   - the asset name has NO leading v: betterleaks_2.0.0-rc.19_linux_x64.tar.gz for tag v2.0.0-rc.19
+#   - github.com's release redirect answers 404 with a 9-byte body from this network, while
+#     api.github.com's browser_download_url succeeds - resolve through the API
+#   - extract with --no-same-owner when the build user lacks CAP_CHOWN: the archive stores uid/gid 1001,
+#     and tar fails without it
+#
+# The version is pinned; a checksum mismatch fails the build rather than shipping a different binary.
+ARG BETTERLEAKS_VERSION=2.0.0-rc.19
+ARG BETTERLEAKS_SHA256_AMD64=01392a0a02579254281c3fb113ea27bc8cf566934eed3122993c88babaf2d8e7
+ARG BETTERLEAKS_SHA256_ARM64=82fe427ddb5bf157890559eb6db7ccdd9379d09b3df768148926c48d1d65f2b0
+RUN set -eux; \
+    # python3 parses the release JSON below. It lives in /root/.local/bin (uv's install dir, line ~59), which
+    # .bashrc puts on PATH - but every other layer here sources its env explicitly rather than trusting the
+    # login shell to have, so this does too. Without it a build-box PATH quirk fails the build on a missing
+    # python3 rather than on anything wrong with the release.
+    export PATH="$PATH:/root/.local/bin"; \
+    ARCH=$(dpkg --print-architecture); \
+    case "$ARCH" in \
+        amd64) BL_ARCH=x64;   BL_SHA="$BETTERLEAKS_SHA256_AMD64" ;; \
+        arm64) BL_ARCH=arm64; BL_SHA="$BETTERLEAKS_SHA256_ARM64" ;; \
+        *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    NAME="betterleaks_${BETTERLEAKS_VERSION}_linux_${BL_ARCH}.tar.gz"; \
+    URL=$(curl -sf "https://api.github.com/repos/betterleaks/betterleaks/releases/tags/v${BETTERLEAKS_VERSION}" \
+        | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d.get('assets',[]) if a['name']=='$NAME'][0])"); \
+    curl -sfL -o /tmp/betterleaks.tar.gz "$URL"; \
+    echo "${BL_SHA}  /tmp/betterleaks.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/betterleaks.tar.gz -C /tmp --no-same-owner; \
+    install -m 0755 /tmp/betterleaks /usr/local/bin/betterleaks; \
+    rm -f /tmp/betterleaks.tar.gz /tmp/betterleaks; \
+    betterleaks version | grep -q "$BETTERLEAKS_VERSION" || { echo "betterleaks version mismatch" >&2; exit 1; }
+
+# leakscan hooks and the --no-verify guard (home-ops hack/leakscan; its README states "agents must not use
+# --no-verify"). Vendored byte-identical to home-ops hack/leakscan minus baseline.txt, gen_known.py and
+# README.md, which only the nightly full-history CronJob uses and which runs from a home-ops checkout, not
+# this image. The entrypoint runs `leakscan install` at boot to generate the hooks and point core.hooksPath
+# at them; this layer places the files and proves the chain is sound before any pod depends on it.
+#
+# The git wrapper lives at /usr/local/bin/git, ahead of /usr/bin/git on PATH. core.hooksPath alone does not
+# stop `git commit --no-verify` (or its short form `-n`, measured 2026-12-11 to skip hooks identically), so
+# the refusal has to sit in front of git itself; there is no git config that makes the flag an error.
+COPY tools/leakscan /usr/local/share/slopyphus/leakscan
+COPY tools/git-leakscan-guard /usr/local/bin/git
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/git /usr/local/share/slopyphus/leakscan/leakscan; \
+    test -r /usr/local/share/slopyphus/leakscan/rules/house.toml; \
+    test -r /usr/local/share/slopyphus/leakscan/allowlist.txt; \
+    bash -n /usr/local/share/slopyphus/leakscan/leakscan; \
+    bash -n /usr/local/bin/git; \
+    # behaviour, tested by full path so it does not depend on PATH order: the guard refuses --no-verify
+    # before exec'ing git, printing why (it exits 1 without running git, so this holds outside a repo)
+    out=$(/usr/local/bin/git commit --no-verify 2>&1 || true); \
+    printf '%s' "$out" | grep -q "refused" || { echo "git guard did not refuse --no-verify: $out" >&2; exit 1; }; \
+    # shadowing: a bare `git` in a login shell must resolve to the guard, not /usr/bin/git, or the refusal
+    # never runs for an agent's commit. This is the runtime property the whole control rests on.
+    [ "$(command -v git)" = "/usr/local/bin/git" ] || { echo "git resolves to $(command -v git), not the guard at /usr/local/bin/git" >&2; exit 1; }; \
+    # pass-through: ordinary git still works through the guard, or every pod's clone/pull breaks at boot
+    /usr/local/bin/git --version >/dev/null
+
 WORKDIR /workspace
 
 # Deliberately not the place where the package ref is pinned: at this point in the build no package is

@@ -1,0 +1,55 @@
+# house.toml - home-ops specific betterleaks rules.
+#
+# IMPORTANT: this file is passed with `-c`, and betterleaks' `-c` REPLACES the
+# embedded default rule set rather than merging with it (measured 2026-12-11:
+# a config containing only this kind of custom rule stopped flagging the
+# built-in github-pat token). So `leakscan` runs betterleaks TWICE - once with
+# no config (built-ins) and once with this file - and unions the findings.
+# Never assume adding a rule here disables nothing else; it disables everything
+# in that pass.
+#
+# Rules here describe SHAPES only. Real secret values must never be committed
+# (see README.md, "Known values"). A value that has already been revoked is no
+# longer secret and may be committed as a literal rule in `burned.toml`.
+
+[[rules]]
+id = "rooter-front-door-key"
+description = "rooter front-door API key (sk-root...); rotates roughly monthly, see clusters/dev/applications/rooter/README.md"
+regex = '''sk-root[A-Za-z0-9_\-]{20,}'''
+keywords = ["sk-root"]
+
+[[rules]]
+id = "openrouter-key"
+description = "OpenRouter API key committed in slopyphus configmap.yaml"
+regex = '''sk-or-v1-[A-Za-z0-9\-_]{20,}'''
+keywords = ["sk-or-v1-"]
+
+[[rules]]
+id = "fleet-webhook-token"
+description = "generic high-entropy token assigned to a *token*/key/password field in a manifest"
+regex = '''(?i)(api[_-]?key|auth[_-]?token|access[_-]?token|secret[_-]?key|password)\s*[:=]\s*["']?[A-Za-z0-9+/_\-]{32,}["']?'''
+keywords = ["api_key", "apiKey", "token", "password", "secret"]
+
+[[rules]]
+id = "woodpecker-token"
+description = "Woodpecker CI token/secret"
+regex = '''(?i)woodpecker[-_]?(token|secret|password)\s*[:=]\s*["']?[A-Za-z0-9+/_\-]{16,}'''
+keywords = ["woodpecker"]
+
+[[rules]]
+id = "gitea-token"
+description = "Gitea personal access token"
+regex = '''(?i)gitea[-_]?(token|pat)\s*[:=]\s*["']?[A-Za-z0-9\-_]{20,}'''
+keywords = ["gitea"]
+
+# NOTE: there is deliberately no private-key rule here. The built-in `private-key`
+# rule already covers PEM/OPENSSH blocks, and a house copy measured 2026-12-11 as
+# 100% redundant: on clusters/ all 11 of its findings landed on the same
+# (path,line) pairs as the built-in, so keeping it just doubled every report.
+# Measured: 22 findings across 11 distinct locations, each hit by both rules.
+
+[[rules]]
+id = "longhorn-backup-credentials"
+description = "Longhorn backup target credentials (S3/NFS) in cluster bootstrap manifests"
+regex = '''(?i)(aws[_-]?access[_-]?key[_-]?id|AWS_ACCESS_KEY_ID|s3_SECRET_KEY)\s*[:=]\s*["']?[A-Za-z0-9+/_\-]{16,}'''
+keywords = ["AWS_ACCESS_KEY_ID", "s3_SECRET_KEY"]
