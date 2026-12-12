@@ -78,7 +78,16 @@ fi
 # (settings-schema.js:266-268 and 277-279); `streaming` is opt-in. Nothing about this gate depends on a flip.
 # The previous default d9d5f3a stays reachable on both roll tags, so pods still running the last image are
 # not stranded by this bump.
-PI_ED_REF=${PI_ED_REF:-b75c58b32a8983a3f0303ddbffc8cb93feccb57f}
+# pi-ed tracks master unless a pin is explicitly set (Ed's directive, via pi-ed, 2026-12: stop pinning
+# versions, track latest). UNSET or EMPTY PI_ED_REF means "track master": the per-pod hook installs pi-ed
+# unpinned and the `pi update --extensions` further down refreshes it to master HEAD. A NON-empty value is
+# pinned exactly as before - validated below (full sha / roll tag, never an abbreviated sha), installed and
+# reconciled against the remote - so this stays backward-compatible while home-ops still injects PI_ED_REF.
+# JOINT LANDING with home-ops: to switch the fleet to master they set configmap.yaml's PI_ED_REF to "" and
+# change NOTHING else - never delete the key, because 18 agent manifests pull it through a non-optional
+# configMapKeyRef and a missing key is a CreateContainerConfigError on every pod. This entrypoint change must
+# be live first: the previous default turned an empty value into the stale baked sha rather than master.
+PI_ED_REF=${PI_ED_REF:-}
 
 # A pin has to be something pi can fetch. Measured 2026-11-29 against github.com/initialed85/pi-ed:
 #   short sha, cold clone        -> installs (the object is already in the fresh clone, no fetch needed)
@@ -88,6 +97,7 @@ PI_ED_REF=${PI_ED_REF:-b75c58b32a8983a3f0303ddbffc8cb93feccb57f}
 # So an abbreviated sha validates on the freshly-built pod you test on and breaks every pod that already
 # has a checkout - which is how 13 agent pods reached CrashLoopBackOff on 2026-11-29 with nothing but a git
 # fatal to read. Fail here instead, with the reason and the fix in the same line.
+if [ -n "$PI_ED_REF" ]; then
 case "$PI_ED_REF" in
 	"")
 	echo "error: PI_ED_REF is empty. Use a roll tag (roll-YYYY-MM-DD), a branch, or a full 40-char sha." >&2
@@ -123,8 +133,9 @@ if ! printf '%s' "$PI_ED_REF" | grep -Eq '^[0-9a-f]{40}$'; then
 fi
 
 if ! bash -lic "pi install git:github.com/initialed85/pi-ed@${PI_ED_REF}"; then
-	echo "error: could not pin the pi-ed package to ${PI_ED_REF}; refusing to start on an unpinned source"
+	echo "error: could not install the pi-ed pin '${PI_ED_REF}'; refusing to start on a pin that does not fetch (leave PI_ED_REF empty to track master)"
 	exit 1
+fi
 fi
 
 # Reconcile the checkout BEFORE asserting on it. Pi force-fetches tags in this step, which is what makes a
@@ -145,6 +156,7 @@ bash -lic 'pi update --extensions'
 # the pin exists to prevent. Compare what the remote says the ref IS against what landed, repair with a
 # forced tag fetch, and only then assert. Repair-first matters: hard-failing here would crash-loop the whole
 # fleet over a stale local tag when one fetch makes the pod correct.
+if [ -n "$PI_ED_REF" ]; then
 PI_ED_DIR=${PI_ED_DIR:-/root/.pi/agent/git/github.com/initialed85/pi-ed}
 remote_target() {
 	# ls-remote lists refs, so an abbreviated or full sha has no line to match: pi can still fetch a full
@@ -188,6 +200,7 @@ if [ -d "$PI_ED_DIR/.git" ]; then
 		fi
 		echo "ok: pi-ed checkout corrected to ${have}"
 	fi
+fi
 fi
 
 # A global setting has to be written where a global setting is read from. `SettingsManager.getCacheWarmingMode`
