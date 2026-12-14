@@ -180,6 +180,35 @@ RUN set -eux; \
     rm -f /tmp/betterleaks.tar.gz /tmp/betterleaks; \
     betterleaks version | grep -q "$BETTERLEAKS_VERSION" || { echo "betterleaks version mismatch" >&2; exit 1; }
 
+# GitHub CLI (gh), requested by Ed via home-ops (2026-12). Binary only: no token or credential is baked
+# here - gh auth persistence is mounted by home-ops as a shared volume, so this layer only puts the `gh`
+# binary on PATH. Resolving the asset through api.github.com rather than github.com's release redirect is
+# the same workaround betterleaks documents above (the redirect answers 404 with a 9-byte body from this
+# network; the API's browser_download_url succeeds). Unlike betterleaks, gh names its archives with Go arch
+# strings that match `dpkg --print-architecture` directly (amd64/arm64), so there is no remapping. The
+# version and both checksums are pinned; a mismatch fails the build rather than shipping a different
+# binary, and the installed `gh --version` is asserted so a bad layer cannot reach a pod.
+ARG GH_VERSION=2.107.0
+ARG GH_SHA256_AMD64=3ff57ee1d323cf8ccb836f8fa4e59b9490aec0ebf596478e90f2ddd796bbb270
+ARG GH_SHA256_ARM64=2aa49071b5cc4665ae6f3af7d513f874fa9a648daf0aa4107f0630444ffbca1f
+RUN set -eux; \
+    export PATH="$PATH:/root/.local/bin"; \
+    ARCH=$(dpkg --print-architecture); \
+    case "$ARCH" in \
+        amd64) GH_SHA="$GH_SHA256_AMD64" ;; \
+        arm64) GH_SHA="$GH_SHA256_ARM64" ;; \
+        *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;; \
+    esac; \
+    NAME="gh_${GH_VERSION}_linux_${ARCH}.tar.gz"; \
+    URL=$(curl -sf "https://api.github.com/repos/cli/cli/releases/tags/v${GH_VERSION}" \
+        | python3 -c "import json,sys; d=json.load(sys.stdin); print([a['browser_download_url'] for a in d.get('assets',[]) if a['name']=='$NAME'][0])"); \
+    curl -sfL -o /tmp/gh.tar.gz "$URL"; \
+    echo "${GH_SHA}  /tmp/gh.tar.gz" | sha256sum -c -; \
+    tar xzf /tmp/gh.tar.gz -C /tmp --no-same-owner; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${ARCH}/bin/gh" /usr/local/bin/gh; \
+    rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${ARCH}"; \
+    gh --version | grep -q "$GH_VERSION" || { echo "gh version mismatch" >&2; exit 1; }
+
 # leakscan hooks and the --no-verify guard (home-ops hack/leakscan; its README states "agents must not use
 # --no-verify"). Vendored byte-identical to home-ops hack/leakscan minus baseline.txt, gen_known.py and
 # README.md, which only the nightly full-history CronJob uses and which runs from a home-ops checkout, not
