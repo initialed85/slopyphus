@@ -113,7 +113,95 @@ print(f"# deduped: {len(p1)} built-in + {len(p2)} house -> {len(p1)+len(uniq2)} 
 PY
 }
 
-# scan_stream FILE LABEL - both passes over a file. Returns 1 if any finding.
+print_jsonl_findings() {
+  python3 - "$1" <<'PY'
+import json, sys
+try:
+    rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8", errors="replace") if l.strip()]
+except (OSError, ValueError):
+    rows = []
+for d in rows:
+    print(f"    {d.get('path')}:{d.get('line')}  [{d.get('rule_id')}] conf={d.get('confidence')}  "
+          f"{d.get('description')}", file=sys.stderr)
+PY
+}
+
+# Classify each line of a unified diff by what the commit does to it:
+#   A = added by this commit, D = removed by it, C = untouched context.
+# betterleaks reports location.start_line as an ABSOLUTE line number in the text it
+# was handed (verified 2026-12-14), and in `stdin` mode it has no filename, so
+# attribution has to come from the patch, not the finding.
+# Parsing is hunk-stateful on purpose: pattern-matching "index "/"--- " anywhere would
+# misread an added line whose content happens to start that way and fail OPEN.
+classify_patch() {
+  python3 - "$1" <<'PY'
+import sys
+try:
+    lines = open(sys.argv[1], encoding="utf-8", errors="replace").read().splitlines()
+except OSError:
+    lines = []
+in_hunk = False
+for i, ln in enumerate(lines, 1):
+    if ln.startswith("@@"):
+        in_hunk = True
+        continue
+    if not in_hunk:
+        continue                      # diff/index/---/+++/mode headers, binary notices
+    if ln.startswith("\\"):
+        continue                      # "\ No newline at end of file"
+    if ln.startswith("+"):
+        print(f"{i} A")
+    elif ln.startswith("-"):
+        print(f"{i} D")
+    elif ln.startswith(" "):
+        print(f"{i} C")
+    else:
+        in_hunk = False               # next file's headers
+PY
+}
+
+# Split a normalized findings file into gate/warn by the kind of line each finding
+# sits on. Anything the classifier does not know about goes to GATE: failing open on
+# an unattributed finding would mean a real leak passes silently.
+split_findings_by_kind() {
+  python3 - "$1" "$2" "$3" "$4" <<'PY'
+import json, sys
+kinds = {}
+try:
+    for row in open(sys.argv[2], encoding="utf-8", errors="replace"):
+        p = row.split()
+        if len(p) == 2:
+            kinds[int(p[0])] = p[1]
+except (OSError, ValueError):
+    pass
+gate, warn = [], []
+try:
+    rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8", errors="replace") if l.strip()]
+except (OSError, ValueError):
+    rows = []
+for d in rows:
+    ln = d.get("line")
+    kind = kinds.get(ln) if isinstance(ln, int) else None
+    (warn if kind in ("D", "C") else gate).append(d)
+for path, rows_ in ((sys.argv[3], gate), (sys.argv[4], warn)):
+    with open(path, "w") as fh:
+        for d in rows_:
+            fh.write(json.dumps(d) + "\n")
+PY
+}
+
+# A betterleaks exit code cannot be the verdict: it is 1 both for "found secrets" and
+# for a fatal error (unparseable config, unwritable output - measured 2026-12-14, all
+# three returning rc=1). The discriminator is the run's own scan-summary record, which
+# every completed run emits and no fatal error does.
+scan_produced_summary() {
+  local jsonl="$1"
+  [ -s "$jsonl" ] && grep -q '"scan"' "$jsonl"
+}
+
+# scan_stream FILE LABEL [KINDS] - both passes over a file. Returns 1 if any finding
+# GATES. With a KINDS file (see classify_patch), only findings on lines the commit
+# ADDS gate; findings on removed or untouched lines are reported but never block.
 scan_stream() {
   local file="$1" label="${2:-input}" rc=0
   local ig; mapfile -t ig < <(ignore_args)
@@ -131,22 +219,44 @@ scan_stream() {
   if command -v python3 >/dev/null 2>&1; then
     merge_jsonl "$WORK/p1.jsonl" "$WORK/p2.jsonl" > "$WORK/merged.txt" 2> "$WORK/merge.log"
     grep -E 'deduped' "$WORK/merge.log" >&2 || true
+    local scanfile="$WORK/merged.txt"
+    # A pass that never completed must not be waved through: losing pass 2 to a broken
+    # house config, or pass 1 to a bad flag, would silently halve coverage while still
+    # reporting "clean". Diagnostics are printed unconditionally - never swallow the
+    # reason a scan did not run.
+    if ! scan_produced_summary "$WORK/p1.jsonl" || { [ -n "$cfg" ] && ! scan_produced_summary "$WORK/p2.jsonl"; }; then
+      say "ERROR: betterleaks did not complete a scan ($label); failing closed."
+      echo "--- pass1 log ---" >&2; cat "$WORK/p1.log" >&2 2>/dev/null
+      if [ -n "$cfg" ]; then
+        echo "--- pass2 log (house rules: $cfg) ---" >&2; cat "$WORK/p2.log" >&2 2>/dev/null
+      fi
+      return 1
+    fi
+    if [ -n "${3:-}" ] && [ -r "${3:-}" ]; then
+      split_findings_by_kind "$WORK/merged.txt" "$3" "$WORK/gate.jsonl" "$WORK/warn.jsonl"
+      scanfile="$WORK/gate.jsonl"
+      local nw; nw="$(count_lines "$WORK/warn.jsonl")"
+      if [ "${nw:-0}" -gt 0 ]; then
+        say "note: $nw finding(s) are on REMOVED or untouched lines - a secret being deleted, or one that predates this commit. Not blocking."
+        print_jsonl_findings "$WORK/warn.jsonl"
+      fi
+    fi
     # count_lines, not `grep -c ... || echo 0`: grep prints "0" AND exits 1 when
     # nothing matched, so the fallback fired too and n became "0\n0". That is the
     # "[: 0 0: integer expected" line every commit and CI log carries; see the note
     # above count_lines for the full story.
-    local n; n="$(count_lines "$WORK/merged.txt")"
+    local n; n="$(count_lines "$scanfile")"
     if [ "${n:-0}" -gt 0 ]; then
       say "$n finding(s) in $label:"
-      python3 -c "
-import json,sys
-for l in open('$WORK/merged.txt'):
-    l=l.strip()
-    if not l.startswith('{'): continue
-    d=json.loads(l)
-    print(f\"    {d['path']}:{d['line']}  [{d['rule_id']}] conf={d['confidence']}  {d['description']}\", file=sys.stderr)
-"
+      print_jsonl_findings "$scanfile"
       return 1
+    fi
+    if [ -n "${3:-}" ] && [ -r "${3:-}" ]; then
+      # Attributed mode: every finding was classified above, so the verdict is the
+      # gate count alone. Falling through to `return $rc` here would re-block on the
+      # exit code that betterleaks also sets for a secret on a line being deleted.
+      say "$label: clean (no findings on lines this commit adds)"
+      return 0
     fi
   else
     # Fallback: no python3, so no de-duplication. Union of raw logs.
@@ -160,14 +270,22 @@ for l in open('$WORK/merged.txt'):
 
 cmd_staged() {
   git rev-parse --git-dir >/dev/null 2>&1 || die "not a git repository"
-  local diff="$WORK/staged.patch"
+  local diff="$WORK/staged.patch" kinds="$WORK/staged.kinds"
   if git diff --cached --quiet 2>/dev/null; then
     say "nothing staged; clean"
     return 0
   fi
   git diff --cached > "$diff"
   say "scanning staged diff ($(wc -l < "$diff" | tr -d ' ') lines)"
-  scan_stream "$diff" "staged"
+  : > "$kinds"
+  if command -v python3 >/dev/null 2>&1; then
+    classify_patch "$diff" > "$kinds"
+  else
+    # Without python3 there are no findings to classify, so scan_stream falls back to
+    # betterleaks' own "WRN leaks found" marker - which still covers removed lines.
+    say "WARNING: python3 unavailable - cannot attribute findings to added lines, so a secret being DELETED still blocks (old behaviour)"
+  fi
+  scan_stream "$diff" "staged" "$kinds"
 }
 
 cmd_msg() {
